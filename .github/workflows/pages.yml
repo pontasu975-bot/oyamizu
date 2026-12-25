@@ -1,1 +1,63 @@
-
+# 公開リポジトリの .github/workflows/pages.yml に置く
+name: Pages
+on:
+  workflow_dispatch:
+  push:
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+    steps:
+      - uses: actions/checkout@v4
+      - name: パスワードページを組み込む
+        env:
+          APK_URL: ${{ secrets.APK_URL }}
+          PAGE_PASSWORD: ${{ secrets.PAGE_PASSWORD }}
+        run: |
+          unzip -o game.zip index.html
+          cat > gate.mjs <<'JS'
+          import fs from 'fs';
+          import c from 'crypto';
+          const {APK_URL, PAGE_PASSWORD} = process.env;
+          if (!APK_URL || !PAGE_PASSWORD) throw new Error('Secrets の APK_URL と PAGE_PASSWORD を設定してください');
+          const s = c.randomBytes(16), i = c.randomBytes(12);
+          const x = c.createCipheriv('aes-256-gcm', c.pbkdf2Sync(PAGE_PASSWORD, s, 600000, 32, 'sha256'), i);
+          const d = Buffer.concat([x.update(APK_URL.trim()), x.final(), x.getAuthTag()]);
+          const D = JSON.stringify([s, i, d].map(b => b.toString('base64')));
+          function gate(D) {
+            if (window.Capacitor && window.Capacitor.isNativePlatform()) return;
+            window.stop(); // ブラウザではゲームを読み込まない
+            document.documentElement.innerHTML = '<head><meta name="viewport" content="width=device-width,initial-scale=1"></head>'
+              + '<body style="margin:0;min-height:100vh;display:grid;place-content:center;gap:12px;background:#0b0a14;color:#f4f1ff;font:16px sans-serif;text-align:center">'
+              + '<form style="display:grid;gap:12px;width:240px"><input type="password" placeholder="パスワード" aria-label="パスワード" style="font-size:16px;padding:12px"><button style="font-size:16px;padding:12px">開く</button></form><p role="status"></p></body>';
+            const f = document.querySelector('form'), m = document.querySelector('p');
+            const bin = t => Uint8Array.from(atob(t), ch => ch.charCodeAt(0));
+            f.onsubmit = async e => {
+              e.preventDefault();
+              try {
+                const [s, i, d] = D.map(bin);
+                const base = await crypto.subtle.importKey('raw', new TextEncoder().encode(f.querySelector('input').value), 'PBKDF2', false, ['deriveKey']);
+                const key = await crypto.subtle.deriveKey({name: 'PBKDF2', salt: s, iterations: 600000, hash: 'SHA-256'}, base, {name: 'AES-GCM', length: 256}, false, ['decrypt']);
+                const a = document.createElement('a');
+                a.href = new TextDecoder().decode(await crypto.subtle.decrypt({name: 'AES-GCM', iv: i}, key, d));
+                a.textContent = 'APKをダウンロード';
+                a.style.cssText = 'color:#ffd66b;font-size:20px;padding:12px';
+                f.replaceWith(a); m.textContent = '';
+              } catch { m.textContent = 'パスワードが違います'; }
+            };
+          }
+          const html = fs.readFileSync('index.html', 'utf8');
+          if (!/<meta charset[^>]*>/i.test(html)) throw new Error('<meta charset> がありません');
+          fs.mkdirSync('site', {recursive: true});
+          fs.writeFileSync('site/index.html', html.replace(/<meta charset[^>]*>/i, t => t + '<script>(' + gate + ')(' + D + ')</script>'));
+          JS
+          node gate.mjs
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+      - uses: actions/deploy-pages@v4
