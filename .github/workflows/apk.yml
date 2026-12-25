@@ -1,0 +1,103 @@
+name: APK
+on:
+  workflow_dispatch:
+  push:
+    paths: [game.zip]
+permissions:
+  contents: write
+env:
+  # 公開ページのURL（自分のものに書き換える）
+  GAME_URL: https://pontasu975-bot.github.io/oyamizu/index.html
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      # 署名鍵は初回だけ作って保存する（更新版を上書きインストールするため）
+      - name: Signing key
+        run: |
+          if [ ! -f sign.keystore ]; then
+            keytool -genkeypair -keystore sign.keystore -storepass android -keypass android \
+              -alias key -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=game"
+            git config user.name github-actions
+            git config user.email github-actions@users.noreply.github.com
+            git add sign.keystore
+            git commit -m "Add signing key"
+            git push
+          fi
+
+      - name: Build
+        run: |
+          case "$GAME_URL" in *ユーザー名*) echo "GAME_URLを書き換えてください"; exit 1;; esac
+          mkdir www
+          unzip -o game.zip
+          cp index.html www/game.html
+          cat > www/index.html <<'HTML'
+          <!doctype html>
+          <meta charset="utf-8">
+          <body style="background:#0b0a14;color:#f4f1ff;font:16px sans-serif;text-align:center">
+          <p>読み込み中…</p>
+          <script>
+          (async () => {
+            const URL_ = "__GAME_URL__";
+            let cache, html;
+            try { cache = await caches.open("game"); } catch (e) {}
+            try {
+              const ac = new AbortController(), t = setTimeout(() => ac.abort(), 10000);
+              const r = await fetch(URL_, {cache: "no-cache", signal: ac.signal});
+              clearTimeout(t);
+              if (!r.ok) throw 0;
+              const copy = r.clone();
+              html = await r.text();
+              try { await cache.put(URL_, copy); } catch (e) {}
+            } catch (e) {
+              const r = (cache && await cache.match(URL_)) || await fetch("game.html");
+              html = await r.text();
+            }
+            document.open(); document.write(html); document.close();
+          })();
+          </script>
+          HTML
+          sed -i "s#__GAME_URL__#$GAME_URL#" www/index.html
+          npm init -y
+          npm install @capacitor/core@8 @capacitor/android@8
+          npm install -D @capacitor/cli@8
+          npx cap init "おやみずガチャ" com.oyamizu.gacha --web-dir www
+          npx cap add android
+          sed -i 's/<activity/<activity android:screenOrientation="sensorLandscape"/' android/app/src/main/AndroidManifest.xml
+          sed -i "s/versionCode 1$/versionCode ${{ github.run_number }}/" android/app/build.gradle
+          if [ -f icon.png ]; then
+            command -v convert || { sudo apt-get update && sudo apt-get install -y imagemagick; }
+            RES=android/app/src/main/res
+            rm -rf $RES/mipmap-anydpi-v26
+            for d in mdpi:48 hdpi:72 xhdpi:96 xxhdpi:144 xxxhdpi:192; do
+              for n in ic_launcher ic_launcher_round ic_launcher_foreground; do
+                convert icon.png -resize ${d#*:}x${d#*:}^ -gravity center -extent ${d#*:}x${d#*:} $RES/mipmap-${d%:*}/$n.png
+              done
+            done
+          fi
+          cd android && ./gradlew assembleDebug
+
+      - name: Sign
+        run: |
+          APKSIGNER=$(ls $ANDROID_HOME/build-tools/*/apksigner | sort -V | tail -1)
+          $APKSIGNER sign --ks sign.keystore --ks-pass pass:android \
+            --out game.apk android/app/build/outputs/apk/debug/app-debug.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: game-apk
+          path: game.apk
+
+      - name: Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create v${{ github.run_number }} game.apk --title "v${{ github.run_number }}" --notes "APK"
